@@ -432,10 +432,16 @@ def with_shifted_occurrence(event: dict[str, Any], occurrence: datetime) -> dict
     return shifted
 
 
-def expand_event_for_range(event: dict[str, Any], start_date: str, end_date: str) -> list[dict[str, Any]]:
+def expand_event_for_range(
+    event: dict[str, Any],
+    start_date: str,
+    end_date: str,
+    excluded_occurrence_starts: set[str] | None = None,
+) -> list[dict[str, Any]]:
     if not event.get("rrule") or event.get("recurrenceId"):
         return [event] if event_in_range(event, start_date, end_date) else []
 
+    excluded_occurrence_starts = excluded_occurrence_starts or set()
     dtstart = event_start_dt(event)
     if dtstart is None:
         return [event]
@@ -446,7 +452,12 @@ def expand_event_for_range(event: dict[str, Any], start_date: str, end_date: str
         occurrences = rule.between(window_start, window_end, inc=True)
     except Exception:
         return [event] if event_in_range(event, start_date, end_date) else []
-    return [with_shifted_occurrence(event, occurrence) for occurrence in occurrences]
+    expanded = [with_shifted_occurrence(event, occurrence) for occurrence in occurrences]
+    return [
+        occurrence
+        for occurrence in expanded
+        if (occurrence.get("startTime") or occurrence.get("startDate") or occurrence.get("occurrenceId")) not in excluded_occurrence_starts
+    ]
 
 
 @dataclass
@@ -623,11 +634,17 @@ class CalDavClient:
             if not event_objects:
                 parse_failures.append({"href": href, "reason": "No VEVENT parsed from calendar-data"})
                 continue
+            overrides_by_uid: dict[str, set[str]] = {}
+            for event_obj in event_objects:
+                recurrence_id = event_obj.get("recurrenceId")
+                if recurrence_id:
+                    overrides_by_uid.setdefault(event_obj["uid"], set()).add(str(recurrence_id))
             for event_obj in event_objects:
                 uid = event_obj["uid"]
                 caldav_event = CalDavEvent(uid, href, urljoin(self.base_url + "/", href), etag, ics, calendar.id)
                 self.cache.upsert(caldav_event)
-                for occurrence in expand_event_for_range(event_obj, start_date, end_date):
+                excluded_starts = overrides_by_uid.get(uid) if event_obj.get("rrule") and not event_obj.get("recurrenceId") else None
+                for occurrence in expand_event_for_range(event_obj, start_date, end_date, excluded_starts):
                     if occurrence.get("cancelled") and not include_cancelled:
                         continue
                     occurrence.update({"href": href, "etag": etag, "calendarId": calendar.id})
