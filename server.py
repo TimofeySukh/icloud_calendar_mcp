@@ -142,6 +142,16 @@ def format_dt(value: str, timezone_name: str | None = None) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def combine_date_time(date_value: Any, time_value: Any) -> str:
+    time_text = str(time_value)
+    if "T" in time_text:
+        return time_text
+    date_text = str(date_value) if date_value else ""
+    if not date_text:
+        raise RuntimeError("date is required when time is not a full datetime")
+    return f"{date_text}T{time_text}"
+
+
 def parse_ics_datetime(value: str, params: dict[str, str]) -> tuple[str | None, str | None, bool]:
     if params.get("VALUE", "").upper() == "DATE" or re.fullmatch(r"\d{8}", value):
         return None, f"{value[0:4]}-{value[4:6]}-{value[6:8]}", True
@@ -181,22 +191,23 @@ def patch_ics_event(ics: str, updates: dict[str, Any]) -> str:
     lines = unfold_ics(ics)
     output: list[str] = []
     in_event = False
+    event_buffer: list[str] = []
     seen: set[str] = set()
 
-    def updated_line(name: str, params: dict[str, str], old_value: str) -> str | None:
+    def updated_line(name: str, params: dict[str, str], old_value: str, seen_props: set[str]) -> str | None:
         if name == "SUMMARY" and "title" in updates:
-            seen.add("SUMMARY")
+            seen_props.add("SUMMARY")
             return f"SUMMARY:{escape_ics_text(str(updates['title']))}"
         if name == "DESCRIPTION" and "description" in updates:
-            seen.add("DESCRIPTION")
+            seen_props.add("DESCRIPTION")
             value = updates.get("description")
             return f"DESCRIPTION:{escape_ics_text(str(value))}" if value else None
         if name == "LOCATION" and "location" in updates:
-            seen.add("LOCATION")
+            seen_props.add("LOCATION")
             value = updates.get("location")
             return f"LOCATION:{escape_ics_text(str(value))}" if value else None
         if name == "DTSTART" and ("start_time" in updates or "start_date" in updates or "is_all_day" in updates):
-            seen.add("DTSTART")
+            seen_props.add("DTSTART")
             if updates.get("is_all_day"):
                 start_date = updates.get("start_date")
                 if not start_date:
@@ -207,9 +218,10 @@ def patch_ics_event(ics: str, updates: dict[str, Any]) -> str:
                 return None
             tz = updates.get("timezone")
             prefix = f";TZID={tz}" if tz else ""
-            return f"DTSTART{prefix}:{format_dt(str(start_time), tz)}"
+            value = combine_date_time(updates.get("start_date"), start_time)
+            return f"DTSTART{prefix}:{format_dt(value, tz)}"
         if name == "DTEND" and ("end_time" in updates or "end_date" in updates or "is_all_day" in updates):
-            seen.add("DTEND")
+            seen_props.add("DTEND")
             if updates.get("is_all_day"):
                 end_date = updates.get("end_date") or updates.get("start_date")
                 if not end_date:
@@ -221,50 +233,77 @@ def patch_ics_event(ics: str, updates: dict[str, Any]) -> str:
                 return None
             tz = updates.get("end_timezone") or updates.get("timezone")
             prefix = f";TZID={tz}" if tz else ""
-            return f"DTEND{prefix}:{format_dt(str(end_time), tz)}"
+            value = combine_date_time(updates.get("end_date") or updates.get("start_date"), end_time)
+            return f"DTEND{prefix}:{format_dt(value, tz)}"
+        if name == "LAST-MODIFIED":
+            seen_props.add("LAST-MODIFIED")
+            return f"LAST-MODIFIED:{utc_now_basic()}"
         return fold_ics_line(";".join([name] + [f"{k}={v}" for k, v in params.items()]) + f":{old_value}")
+
+    def patch_event_buffer(buffer: list[str]) -> list[str]:
+        # Recurrence overrides carry RECURRENCE-ID. Leave those untouched when
+        # updating a whole series; otherwise iCloud rejects the resource.
+        if any(line.upper().startswith("RECURRENCE-ID") for line in buffer):
+            return buffer
+
+        patched: list[str] = []
+        seen_props: set[str] = set()
+        for line in buffer:
+            upper = line.upper()
+            if upper in {"BEGIN:VEVENT", "END:VEVENT"}:
+                if upper == "END:VEVENT":
+                    if "title" in updates and "SUMMARY" not in seen_props:
+                        patched.append(f"SUMMARY:{escape_ics_text(str(updates['title']))}")
+                    if "description" in updates and "DESCRIPTION" not in seen_props and updates.get("description"):
+                        patched.append(f"DESCRIPTION:{escape_ics_text(str(updates['description']))}")
+                    if "location" in updates and "LOCATION" not in seen_props and updates.get("location"):
+                        patched.append(f"LOCATION:{escape_ics_text(str(updates['location']))}")
+                    if ("start_time" in updates or "start_date" in updates or "is_all_day" in updates) and "DTSTART" not in seen_props:
+                        if updates.get("is_all_day"):
+                            patched.append(f"DTSTART;VALUE=DATE:{str(updates['start_date']).replace('-', '')}")
+                        else:
+                            tz = updates.get("timezone")
+                            prefix = f";TZID={tz}" if tz else ""
+                            value = combine_date_time(updates.get("start_date"), updates["start_time"])
+                            patched.append(f"DTSTART{prefix}:{format_dt(value, tz)}")
+                    if ("end_time" in updates or "end_date" in updates or "is_all_day" in updates) and "DTEND" not in seen_props:
+                        if updates.get("is_all_day"):
+                            end_date = updates.get("end_date") or updates.get("start_date")
+                            exclusive = (datetime.strptime(str(end_date), "%Y-%m-%d").date() + timedelta(days=1)).strftime("%Y%m%d")
+                            patched.append(f"DTEND;VALUE=DATE:{exclusive}")
+                        else:
+                            tz = updates.get("end_timezone") or updates.get("timezone")
+                            prefix = f";TZID={tz}" if tz else ""
+                            value = combine_date_time(updates.get("end_date") or updates.get("start_date"), updates["end_time"])
+                            patched.append(f"DTEND{prefix}:{format_dt(value, tz)}")
+                    if "LAST-MODIFIED" not in seen_props:
+                        patched.append(f"LAST-MODIFIED:{utc_now_basic()}")
+                patched.append(line)
+                continue
+            prop = split_ics_prop(line)
+            if prop:
+                replacement = updated_line(*prop, seen_props)
+                if replacement:
+                    patched.append(replacement)
+            else:
+                patched.append(line)
+        return patched
 
     for line in lines:
         upper = line.upper()
         if upper == "BEGIN:VEVENT":
             in_event = True
-            output.append(line)
-            continue
-        if upper == "END:VEVENT" and in_event:
-            if "title" in updates and "SUMMARY" not in seen:
-                output.append(f"SUMMARY:{escape_ics_text(str(updates['title']))}")
-            if "description" in updates and "DESCRIPTION" not in seen and updates.get("description"):
-                output.append(f"DESCRIPTION:{escape_ics_text(str(updates['description']))}")
-            if "location" in updates and "LOCATION" not in seen and updates.get("location"):
-                output.append(f"LOCATION:{escape_ics_text(str(updates['location']))}")
-            if ("start_time" in updates or "start_date" in updates or "is_all_day" in updates) and "DTSTART" not in seen:
-                if updates.get("is_all_day"):
-                    output.append(f"DTSTART;VALUE=DATE:{str(updates['start_date']).replace('-', '')}")
-                else:
-                    tz = updates.get("timezone")
-                    prefix = f";TZID={tz}" if tz else ""
-                    output.append(f"DTSTART{prefix}:{format_dt(str(updates['start_time']), tz)}")
-            if ("end_time" in updates or "end_date" in updates or "is_all_day" in updates) and "DTEND" not in seen:
-                if updates.get("is_all_day"):
-                    end_date = updates.get("end_date") or updates.get("start_date")
-                    exclusive = (datetime.strptime(str(end_date), "%Y-%m-%d").date() + timedelta(days=1)).strftime("%Y%m%d")
-                    output.append(f"DTEND;VALUE=DATE:{exclusive}")
-                else:
-                    tz = updates.get("end_timezone") or updates.get("timezone")
-                    prefix = f";TZID={tz}" if tz else ""
-                    output.append(f"DTEND{prefix}:{format_dt(str(updates['end_time']), tz)}")
-            output.append(f"LAST-MODIFIED:{utc_now_basic()}")
-            output.append(line)
-            in_event = False
+            event_buffer = [line]
             continue
         if in_event:
-            prop = split_ics_prop(line)
-            if prop:
-                replacement = updated_line(*prop)
-                if replacement:
-                    output.append(replacement)
-                continue
-        output.append(line)
+            event_buffer.append(line)
+        if upper == "END:VEVENT" and in_event:
+            output.extend(patch_event_buffer(event_buffer))
+            in_event = False
+            event_buffer = []
+            continue
+        if not in_event:
+            output.append(line)
     return "\r\n".join(output) + "\r\n"
 
 
